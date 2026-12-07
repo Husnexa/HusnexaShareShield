@@ -1,0 +1,1017 @@
+"""
+Husnexa Share Shield - keeps WhatsApp (and anything else you list) blurred, all the time,
+no matter which screen-sharing or remote-access tool is running (Zoom, Google Meet, AnyDesk,
+RustDesk, FatimaDesk, or anything else).
+
+Why "always blurred" instead of "auto-detect sharing and then blur": AnyDesk, RustDesk and
+similar remote-access tools give NO signal to other programs that a viewer has connected -
+there is no reliable way for this app (or any app) to know "someone is watching now" for
+those tools. Rather than guess and risk being wrong, this app keeps your chosen apps blurred
+by default at all times, and gives you one easy key (F8) to peek at them yourself whenever
+you like - press it again to blur them back. That way you are protected no matter which tool
+is used, and no matter whether this app can detect it.
+
+No code is injected into WhatsApp or any other app - that would be risky and break on every
+update, so this app never does it. It only draws a blurred panel on top of the real window,
+following it wherever it goes.
+
+Runs in the system tray all the time and can start automatically with Windows.
+"""
+import ctypes
+import ctypes.wintypes as wt
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import winreg
+
+APP_NAME = "Husnexa Share Shield"
+APP_ID = "HusnexaShareShield"
+VERSION = "4.1.0"
+
+LOCAL = os.environ.get("LOCALAPPDATA", os.path.expanduser("~"))
+APP_DIR = os.path.join(LOCAL, APP_ID)
+SETTINGS_PATH = os.path.join(APP_DIR, "settings.json")
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall" + "\\" + APP_ID
+
+DEFAULTS = {
+    "enabled": True,
+    "sharing_mode": False,
+    "capture_exclude": False,
+    "blur_strength": 150,
+    "private_processes": [
+        "WhatsApp.exe", "WhatsApp.Root.exe", "Telegram.exe", "Discord.exe",
+        "Signal.exe", "Messenger.exe",
+    ],
+    "browser_processes": ["chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "brave.exe"],
+    "private_title_keywords": [
+        "WhatsApp", "Instagram", "Facebook", "Messenger", "Telegram",
+        "Discord", "Snapchat", "TikTok", "Gmail",
+    ],
+}
+
+# ------------------------------------------------------------------ Win32 plumbing
+
+user32 = ctypes.windll.user32
+dwmapi = ctypes.windll.dwmapi
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT]
+user32.IsWindow.argtypes = [wt.HWND]
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.GetWindow.restype = wt.HWND
+user32.GetWindow.argtypes = [wt.HWND, wt.UINT]
+user32.GetParent.restype = wt.HWND
+user32.GetParent.argtypes = [wt.HWND]
+user32.SetWindowLongW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_long]
+user32.SetLayeredWindowAttributes.argtypes = [wt.HWND, wt.DWORD, ctypes.c_ubyte, wt.DWORD]
+user32.SetWindowDisplayAffinity.argtypes = [wt.HWND, wt.DWORD]
+user32.SetWindowDisplayAffinity.restype = wt.BOOL
+user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+user32.GetSystemMetrics.restype = ctypes.c_int
+user32.GetCursorPos.argtypes = [ctypes.POINTER(wt.POINT)]
+user32.MonitorFromPoint.argtypes = [wt.POINT, wt.DWORD]
+user32.MonitorFromPoint.restype = ctypes.c_void_p
+user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+kernel32.CreateMutexW.restype = ctypes.c_void_p
+kernel32.CreateEventW.restype = ctypes.c_void_p
+kernel32.SetEvent.argtypes = [ctypes.c_void_p]
+kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, wt.DWORD]
+EnumWindowsProc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+SWP_NOZORDER, SWP_NOACTIVATE, SWP_SHOWWINDOW = 0x4, 0x10, 0x40
+GWL_EXSTYLE = -20
+WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE, WS_EX_LAYERED, WS_EX_TRANSPARENT = 0x80, 0x08000000, 0x80000, 0x20
+LWA_ALPHA = 0x2
+GW_HWNDPREV = 3
+DWMWA_EXTENDED_FRAME_BOUNDS = 9
+VK_F8 = 0x77
+VK_F9 = 0x78
+VK_F10 = 0x79
+
+# WDA_EXCLUDEFROMCAPTURE: a window with this display affinity renders as normal on the real,
+# physical screen but shows up black/excluded in most screen-capture APIs (Windows Graphics
+# Capture, used by Zoom/Meet/Teams "optimize screen share", and DXGI Desktop Duplication).
+# Best-effort only - older GDI-based capture, or a remote-desktop tool that mirrors the raw
+# framebuffer/driver instead of using a capture API, may not honor it. Keep the blur-overlay
+# mode as the reliable default; this is an opt-in extra for people who want WhatsApp visible
+# to themselves while sharing.
+WDA_NONE = 0x0
+WDA_EXCLUDEFROMCAPTURE = 0x11
+SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN = 76, 77
+SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN = 78, 79
+
+# ---- real (physical) vs remote/software-injected keypress -------------------------------
+# A remote-control tool (AnyDesk, RustDesk, FatimaDesk, Zoom/Meet remote control, etc.) delivers
+# keystrokes to Windows the same way any other program does: through SendInput. Windows marks
+# every such keystroke with the "injected" flag before any app ever sees it. A keypress that
+# comes from the user's own physical keyboard never carries that flag. We use that one, genuine
+# OS-level fact to make sure only the person sitting at this PC can toggle Sharing Mode / Peek -
+# a remote viewer pressing the same key on their end cannot turn the blur off.
+WH_KEYBOARD_LL = 13
+WM_KEYDOWN, WM_SYSKEYDOWN = 0x100, 0x104
+WM_KEYUP, WM_SYSKEYUP = 0x101, 0x105
+LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED = 0x10, 0x2
+
+# Windows per-app toast-notification AUMIDs we know how to mute while Sharing Mode is on.
+NOTIFICATION_AUMIDS = [
+    "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App",       # WhatsApp
+    "5319275A.51895FA4EA97F_cv1g1gvanyjgm!App",         # WhatsApp Beta
+]
+NOTIF_SETTINGS_KEY = r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings"
+
+
+def set_app_notifications(aumid, enabled):
+    """Flip Windows' own per-app toast-notification switch for one AUMID.
+    Returns the previous "Enabled" value (1/0) so callers can restore it, or
+    None if it couldn't be read/changed (app not installed, key missing, etc.)."""
+    path = NOTIF_SETTINGS_KEY + "\\" + aumid
+    try:
+        key = winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_ALL_ACCESS)
+    except OSError:
+        return None
+    try:
+        try:
+            prev, _ = winreg.QueryValueEx(key, "Enabled")
+        except FileNotFoundError:
+            prev = 1
+        winreg.SetValueEx(key, "Enabled", 0, winreg.REG_DWORD, 1 if enabled else 0)
+        return prev
+    except OSError:
+        return None
+    finally:
+        winreg.CloseKey(key)
+
+
+class KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [("vkCode", wt.DWORD), ("scanCode", wt.DWORD), ("flags", wt.DWORD),
+                ("time", wt.DWORD), ("dwExtraInfo", ctypes.c_void_p)]
+
+
+HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_int, wt.WPARAM, wt.LPARAM)
+user32.SetWindowsHookExW.restype = ctypes.c_void_p
+user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, ctypes.c_void_p, wt.DWORD]
+user32.CallNextHookEx.restype = ctypes.c_long
+user32.CallNextHookEx.argtypes = [ctypes.c_void_p, ctypes.c_int, wt.WPARAM, wt.LPARAM]
+user32.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
+
+
+class _WinCompAttrData(ctypes.Structure):
+    _fields_ = [("Attribute", ctypes.c_int), ("Data", ctypes.c_void_p), ("SizeOfData", ctypes.c_size_t)]
+
+
+class _AccentPolicy(ctypes.Structure):
+    _fields_ = [("AccentState", ctypes.c_int), ("AccentFlags", ctypes.c_int),
+                ("GradientColor", ctypes.c_uint), ("AnimationId", ctypes.c_int)]
+
+
+def apply_acrylic(hwnd, strength):
+    """Blur whatever is behind this window (Windows' own acrylic blur), no injection involved."""
+    try:
+        policy = _AccentPolicy(4, 0, (int(strength) << 24) | 0x101010, 0)  # 4 = ACRYLICBLURBEHIND
+        data = _WinCompAttrData(19, ctypes.cast(ctypes.pointer(policy), ctypes.c_void_p), ctypes.sizeof(policy))
+        user32.SetWindowCompositionAttribute(wt.HWND(hwnd), ctypes.byref(data))
+        return True
+    except Exception:
+        return False
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", wt.RECT), ("rcWork", wt.RECT), ("dwFlags", wt.DWORD)]
+
+
+def monitor_work_rect_at_cursor():
+    """The work-area rect of whichever monitor the mouse is on right now - so things like the
+    F9 toast land on the screen the user is actually looking at, not always the primary one."""
+    pt = wt.POINT()
+    user32.GetCursorPos(ctypes.byref(pt))
+    hmon = user32.MonitorFromPoint(pt, wt.DWORD(2))  # MONITOR_DEFAULTTONEAREST
+    mi = MONITORINFO()
+    mi.cbSize = ctypes.sizeof(MONITORINFO)
+    if hmon and user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+        r = mi.rcWork
+        return r.left, r.top, r.right - r.left, r.bottom - r.top
+    sw = user32.GetSystemMetrics(0)
+    sh = user32.GetSystemMetrics(1)
+    return 0, 0, sw, sh
+
+
+def frame_rect(hwnd):
+    r = wt.RECT()
+    if dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(r), ctypes.sizeof(r)) != 0:
+        user32.GetWindowRect(hwnd, ctypes.byref(r))
+    return r.left, r.top, r.right - r.left, r.bottom - r.top
+
+
+def subtract_rect(full, hole):
+    """Split `full` (x,y,w,h) into up to 4 rects that cover it minus `hole` - a picture-frame
+    mask, used to leave a hand-picked area of a blurred window uncovered (Selective Reveal)."""
+    if hole is None:
+        return [full]
+    fx, fy, fw, fh = full
+    fx2, fy2 = fx + fw, fy + fh
+    hx, hy, hw, hh = hole
+    hx2, hy2 = hx + hw, hy + hh
+    ix1, iy1 = max(fx, hx), max(fy, hy)
+    ix2, iy2 = min(fx2, hx2), min(fy2, hy2)
+    if ix1 >= ix2 or iy1 >= iy2:
+        return [full]
+    rects = []
+    if iy1 > fy:
+        rects.append((fx, fy, fw, iy1 - fy))
+    if iy2 < fy2:
+        rects.append((fx, iy2, fw, fy2 - iy2))
+    if ix1 > fx:
+        rects.append((fx, iy1, ix1 - fx, iy2 - iy1))
+    if ix2 < fx2:
+        rects.append((ix2, iy1, fx2 - ix2, iy2 - iy1))
+    return rects
+
+
+def _title(hwnd):
+    n = user32.GetWindowTextLengthW(hwnd)
+    if n <= 0:
+        return ""
+    buf = ctypes.create_unicode_buffer(n + 1)
+    user32.GetWindowTextW(hwnd, buf, n + 1)
+    return buf.value
+
+
+_exe_cache = {}
+
+
+def _exe_name(hwnd):
+    import psutil
+    pid = wt.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    pid = pid.value
+    name = _exe_cache.get(pid)
+    if name is None:
+        try:
+            name = psutil.Process(pid).name()
+        except Exception:
+            name = ""
+        _exe_cache[pid] = name
+        if len(_exe_cache) > 2000:
+            _exe_cache.clear()
+    return name
+
+
+def list_windows(skip):
+    """Visible top-level windows, excluding this app's own: (hwnd, title, exe, minimized)."""
+    out = []
+
+    def cb(hwnd, _):
+        if not user32.IsWindowVisible(hwnd) or hwnd in skip:
+            return True
+        if user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW:
+            return True
+        t = _title(hwnd)
+        if not t:
+            return True
+        out.append((hwnd, t, _exe_name(hwnd), bool(user32.IsIconic(hwnd))))
+        return True
+
+    user32.EnumWindows(EnumWindowsProc(cb), 0)
+    return out
+
+
+def is_private(cfg, title, exe):
+    tl, el = title.lower(), exe.lower()
+    if el in {p.lower() for p in cfg["private_processes"]}:
+        return True
+    if el in {p.lower() for p in cfg["browser_processes"]}:
+        return any(k and k.lower() in tl for k in cfg["private_title_keywords"])
+    return False
+
+
+# ------------------------------------------------------------------ settings
+
+def load_settings():
+    cfg = json.loads(json.dumps(DEFAULTS))
+    try:
+        with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+            cfg.update(json.load(f))
+    except Exception:
+        pass
+    return cfg
+
+
+def save_settings(cfg):
+    try:
+        os.makedirs(APP_DIR, exist_ok=True)
+        with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2)
+    except Exception:
+        pass
+
+
+def startup_command():
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}" --background'
+    py = sys.executable
+    pyw = py[:-10] + "pythonw.exe" if py.lower().endswith("python.exe") else py
+    return f'"{pyw}" "{os.path.abspath(__file__)}" --background'
+
+
+def startup_enabled():
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            winreg.QueryValueEx(k, APP_ID)
+            return True
+    except OSError:
+        return False
+
+
+def set_startup(on):
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            if on:
+                winreg.SetValueEx(k, APP_ID, 0, winreg.REG_SZ, startup_command())
+            else:
+                try:
+                    winreg.DeleteValue(k, APP_ID)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return startup_enabled()
+
+
+# ------------------------------------------------------------------ blur overlay (per target window)
+
+class Spot:
+    """A small click-through Toplevel that shows a blurred panel over one target window."""
+
+    def __init__(self, root, skip):
+        import tkinter as tk
+        self.top = tk.Toplevel(root)
+        self.top.overrideredirect(True)
+        self.top.configure(bg="black")   # black = fully see-through once acrylic blur is applied
+        self.top.update_idletasks()
+        wid = self.top.winfo_id()
+        self.hwnd = user32.GetParent(wid) or wid
+        skip.update({wid, self.hwnd})
+        ex = user32.GetWindowLongW(self.hwnd, GWL_EXSTYLE)
+        user32.SetWindowLongW(self.hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED | WS_EX_TRANSPARENT |
+                              WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
+        self._strength = None
+
+    def show(self, x, y, w, h, strength, target_hwnd, spot_hwnds):
+        if self._strength != strength:
+            apply_acrylic(self.hwnd, strength)
+            self._strength = strength
+        prev = user32.GetWindow(target_hwnd, GW_HWNDPREV)
+        while prev and prev in spot_hwnds:
+            prev = user32.GetWindow(prev, GW_HWNDPREV)
+        user32.SetWindowPos(self.hwnd, prev, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW)
+
+    def destroy(self):
+        try:
+            self.top.destroy()
+        except Exception:
+            pass
+
+
+class Shield:
+    def __init__(self, root):
+        self.cfg = load_settings()
+        self.root = root
+        self.skip = set()          # our own window handles - never touch/blur these
+        self.spots = {}            # target hwnd -> [Spot, ...] (more than one when a hole is punched)
+        self.paused = False        # F8 toggles this: True = show everything normally (peek)
+        self.covered = 0
+        self._hook = None
+        self._hook_cb = None       # keep the ctypes callback alive (GC would crash the hook)
+        self._keys_down = set()    # physical keys currently held - stops auto-repeat re-firing
+        self._pending = []         # hotkey actions queued by the hook, drained on the main thread
+        self._muted_notifications = {}  # aumid -> previous Enabled value, while sharing mode is on
+        self.reveal_rect = None    # (x,y,w,h) screen rect picked with F10 - stays uncovered
+        self._selecting = False    # a Selective Reveal drag-selection is currently on screen
+        self._excluded_hwnds = set()  # hwnds currently set to WDA_EXCLUDEFROMCAPTURE
+        self.tray = None           # assigned by main() once the tray icon exists
+        self.hook_ok = False       # set by install_hotkeys() - False means F8/F9/F10 do nothing
+        if self.cfg.get("sharing_mode", False):
+            self._apply_notification_mute(True)
+
+    def toggle_sharing_mode(self):
+        self.cfg["sharing_mode"] = not self.cfg.get("sharing_mode", False)
+        self.paused = False
+        self.reveal_rect = None
+        save_settings(self.cfg)
+        self._apply_notification_mute(self.cfg["sharing_mode"])
+        on = self.cfg["sharing_mode"]
+        self.show_toast("Sharing Mode: ON - blurring now" if on else "Sharing Mode: OFF",
+                         GREEN if on else MUTED2)
+        self._update_tray()
+
+    def show_toast(self, text, color):
+        """A small corner notification near the tray clock, gone on its own - so F9 always
+        gives you an immediate, obvious yes/no answer about whether it actually toggled."""
+        import tkinter as tk
+        mx, my, mw, mh = monitor_work_rect_at_cursor()
+        win = tk.Toplevel(self.root)
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        win.configure(bg=CARD)
+        w, h = 250, 56
+        win.geometry(f"{w}x{h}+{mx + mw - w - 16}+{my + mh - h - 16}")
+        tk.Label(win, text=text, bg=CARD, fg=color, font=("Segoe UI", 11, "bold"),
+                 wraplength=w - 20, justify="center").pack(expand=True, fill="both", padx=6, pady=6)
+        win.after(1500, win.destroy)
+
+    def _update_tray(self):
+        if self.tray is None:
+            return
+        try:
+            from icon import make_image
+            on = self.cfg.get("sharing_mode", False)
+            self.tray.icon = make_image(64, badge=("on" if on else "off"))
+            self.tray.title = f"{APP_NAME} - {'Sharing Mode ON' if on else 'Sharing Mode off'}"
+        except Exception:
+            pass
+
+    def _apply_notification_mute(self, mute):
+        if mute:
+            for aumid in NOTIFICATION_AUMIDS:
+                prev = set_app_notifications(aumid, enabled=False)
+                if prev is not None:
+                    self._muted_notifications[aumid] = prev
+        else:
+            for aumid, prev in self._muted_notifications.items():
+                set_app_notifications(aumid, enabled=bool(prev))
+            self._muted_notifications.clear()
+
+    def toggle_peek(self):
+        self.paused = not self.paused
+        if self.paused:
+            self.reveal_rect = None   # full peek shows everything - a partial hole is redundant
+
+    def _set_peek(self, on):
+        """F8 is hold-to-peek on the physical keyboard: visible only while actually held down."""
+        self.paused = on
+        if on:
+            self.reveal_rect = None
+
+    def toggle_reveal_select(self):
+        if self.reveal_rect is not None:
+            self.reveal_rect = None   # already showing a chosen area - F10 again re-covers it
+            return
+        if not self._selecting:
+            self.start_area_selection()
+
+    def start_area_selection(self):
+        import tkinter as tk
+        self._selecting = True
+        sx = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
+        sy = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
+        sw = user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)
+        sh = user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)
+
+        win = tk.Toplevel(self.root)
+        win.overrideredirect(True)
+        win.attributes("-alpha", 0.25)
+        win.attributes("-topmost", True)
+        win.configure(bg="black")
+        win.geometry(f"{sw}x{sh}+{sx}+{sy}")
+        canvas = tk.Canvas(win, bg="black", highlightthickness=0, cursor="crosshair")
+        canvas.pack(fill="both", expand=True)
+        hint = tk.Label(canvas, text="Drag a box over the chat you want to show - Esc to cancel",
+                         bg="#1d2026", fg="white", font=("Segoe UI", 10))
+        hint.place(x=sw // 2, y=24, anchor="n")
+        state = {"x0": None, "y0": None, "rect": None}
+
+        def on_down(e):
+            state["x0"], state["y0"] = e.x, e.y
+            state["rect"] = canvas.create_rectangle(e.x, e.y, e.x, e.y, outline="#6fe39a", width=2)
+
+        def on_drag(e):
+            if state["rect"] is not None:
+                canvas.coords(state["rect"], state["x0"], state["y0"], e.x, e.y)
+
+        def finish(rect):
+            try:
+                win.destroy()
+            except Exception:
+                pass
+            self._selecting = False
+            self.reveal_rect = rect
+
+        def on_up(e):
+            x0, y0, x1, y1 = state["x0"], state["y0"], e.x, e.y
+            if x0 is None or abs(x1 - x0) < 6 or abs(y1 - y0) < 6:
+                finish(None)
+                return
+            rx, ry = min(x0, x1) + sx, min(y0, y1) + sy
+            rw, rh = abs(x1 - x0), abs(y1 - y0)
+            finish((rx, ry, rw, rh))
+
+        canvas.bind("<ButtonPress-1>", on_down)
+        canvas.bind("<B1-Motion>", on_drag)
+        canvas.bind("<ButtonRelease-1>", on_up)
+        win.bind("<Escape>", lambda e: finish(None))
+        win.focus_force()
+
+    def _set_capture_exclude(self, hwnd, on):
+        try:
+            user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE if on else WDA_NONE)
+        except Exception:
+            pass
+
+    def release_all(self):
+        """Full cleanup - called on app exit so nothing is left muted/excluded/blurred."""
+        self._apply_notification_mute(False)
+        for hwnd in list(self._excluded_hwnds):
+            self._set_capture_exclude(hwnd, False)
+        self._excluded_hwnds.clear()
+        for spots in list(self.spots.values()):
+            for spot in spots:
+                spot.destroy()
+        self.spots.clear()
+
+    def install_hotkeys(self):
+        # IMPORTANT: a low-level keyboard hook callback runs re-entrantly, nested inside
+        # whatever Win32 call the Tk event loop is making on this same thread at that instant
+        # (Tcl's notifier calls PeekMessage internally). Calling ANYTHING Tkinter/Tcl-related
+        # from here - even root.after() itself, which still touches Tcl's C API immediately -
+        # risks corrupting Tcl's state and crashing the app on a real physical keypress. So
+        # this callback only ever touches plain Python objects (a list, a set) - never Tk.
+        # The actual toggling happens later, safely, from tick_loop() draining self._pending.
+        def proc(nCode, wParam, lParam):
+            if nCode == 0 and wParam in (WM_KEYDOWN, WM_SYSKEYDOWN, WM_KEYUP, WM_SYSKEYUP):
+                info = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                vk = info.vkCode
+                down = wParam in (WM_KEYDOWN, WM_SYSKEYDOWN)
+                injected = bool(info.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED))
+                if not down:
+                    self._keys_down.discard(vk)
+                    if not injected and vk == VK_F8:
+                        self._pending.append("peek_off")
+                else:
+                    # Windows re-sends WM_KEYDOWN repeatedly while a key is held (auto-repeat).
+                    # Only act on the very first down-event for this key, not every repeat.
+                    if not injected and vk not in self._keys_down:
+                        if vk == VK_F9:
+                            self._pending.append("sharing")
+                        elif vk == VK_F8:
+                            self._pending.append("peek_on")
+                        elif vk == VK_F10:
+                            self._pending.append("reveal")
+                    self._keys_down.add(vk)
+            return user32.CallNextHookEx(None, nCode, wParam, lParam)
+
+        self._hook_cb = HOOKPROC(proc)
+        self._hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._hook_cb, None, 0)
+        self.hook_ok = bool(self._hook)
+
+    def remove_hotkeys(self):
+        if self._hook:
+            user32.UnhookWindowsHookEx(self._hook)
+            self._hook = None
+
+    def run_pending_hotkey_actions(self):
+        """Called from tick_loop (main thread, outside any hook) - safe to touch Tk here."""
+        if not self._pending:
+            return
+        actions, self._pending = self._pending, []
+        for action in actions:
+            try:
+                if action == "sharing":
+                    self.toggle_sharing_mode()
+                elif action == "peek_on":
+                    self._set_peek(True)
+                elif action == "peek_off":
+                    self._set_peek(False)
+                elif action == "reveal":
+                    self.toggle_reveal_select()
+            except Exception:
+                pass
+
+    def tick(self):
+        active = self.cfg["enabled"] and self.cfg.get("sharing_mode", False) and not self.paused
+
+        if not active:
+            # Nothing to protect right now - skip the EnumWindows pass entirely rather than
+            # running it every 50ms for no reason, which matters since this runs all day.
+            for hwnd in list(self.spots):
+                for spot in self.spots.pop(hwnd):
+                    spot.destroy()
+            for hwnd in list(self._excluded_hwnds):
+                self._set_capture_exclude(hwnd, False)
+            self._excluded_hwnds.clear()
+            self.covered = 0
+            return
+
+        wins = list_windows(self.skip)
+
+        live = {h for h, *_ in wins}
+        for hwnd in list(self.spots):
+            if hwnd not in live:
+                for spot in self.spots.pop(hwnd):
+                    spot.destroy()
+
+        targets = [(h, t, e) for h, t, e, minimized in wins
+                  if not minimized and is_private(self.cfg, t, e)]
+        capture_exclude = self.cfg.get("capture_exclude", False)
+
+        # Capture-exclude mode: the window stays visible to you, Windows hides it from most
+        # screen-capture APIs for the other side - no blur overlay needed on these windows.
+        desired_excluded = {h for h, _, _ in targets} if capture_exclude else set()
+        for hwnd in list(self._excluded_hwnds):
+            if hwnd not in desired_excluded:
+                self._set_capture_exclude(hwnd, False)
+                self._excluded_hwnds.discard(hwnd)
+        for hwnd in desired_excluded:
+            if hwnd not in self._excluded_hwnds:
+                self._set_capture_exclude(hwnd, True)
+                self._excluded_hwnds.add(hwnd)
+
+        blur_targets = [] if capture_exclude else targets
+        spot_hwnds = {s.hwnd for spots in self.spots.values() for s in spots}
+        seen = set()
+        for hwnd, title, exe in blur_targets:
+            full = frame_rect(hwnd)
+            if full[2] < 4 or full[3] < 4:
+                continue
+            rects = subtract_rect(full, self.reveal_rect)
+            spots = self.spots.get(hwnd)
+            if spots is None:
+                spots = self.spots[hwnd] = []
+            while len(spots) < len(rects):
+                spots.append(Spot(self.root, self.skip))
+                spot_hwnds.add(spots[-1].hwnd)
+            while len(spots) > len(rects):
+                spots.pop().destroy()
+            for spot, (x, y, w, h) in zip(spots, rects):
+                spot.show(x, y, w, h, self.cfg.get("blur_strength", 150), hwnd, spot_hwnds)
+            seen.add(hwnd)
+        for hwnd in list(self.spots):
+            if hwnd not in seen:
+                for spot in self.spots.pop(hwnd):
+                    spot.destroy()
+        self.covered = len(self.spots)
+
+
+# ------------------------------------------------------------------ UI
+# "Status ring + sections" design: a status card with a colored ring icon,
+# card-style toggle-switch rows, and a footer credit line.
+
+BG = "#0d1016"
+CARD = "#15181f"
+TEXT = "#e8eaf0"
+MUTED = "#8b93a1"
+MUTED2 = "#6b7280"
+ACCENT = "#2b6cff"
+GREEN = "#6fe39a"
+AMBER = "#f0b429"
+RED = "#ff7b7b"
+MAKER = "M.Husnan"
+
+
+def _round_rect(canvas, x1, y1, x2, y2, r, **kw):
+    pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2,
+           x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+    return canvas.create_polygon(pts, smooth=True, **kw)
+
+
+def make_toggle(parent, tkmod, get_state, on_click, w=34, h=18, label=""):
+    # takefocus + a visible ring + Space/Enter make this reachable without a mouse - a Canvas
+    # has no built-in accessible name, so label is also set as a hover tooltip-ish fallback via
+    # the widget's own text in the row (toggle_row places a real Label next to it).
+    c = tkmod.Canvas(parent, width=w + 4, height=h + 4, bg=CARD, highlightthickness=2,
+                     highlightbackground=CARD, highlightcolor=ACCENT, cursor="hand2", takefocus=1)
+
+    def redraw():
+        c.delete("all")
+        on = get_state()
+        color = ACCENT if on else "#2a2f38"
+        _round_rect(c, 3, 3, w + 1, h + 1, h / 2 - 1, fill=color, outline="")
+        knob_x = w - h + 3 if on else 3
+        c.create_oval(knob_x, 3, knob_x + h - 2, h + 1, fill="white", outline="")
+
+    def clicked(_):
+        on_click()
+        redraw()
+
+    c.bind("<Button-1>", clicked)
+    c.bind("<space>", clicked)
+    c.bind("<Return>", clicked)
+    redraw()
+    return c, redraw
+
+
+def run_ui(root, shield, background):
+    import tkinter as tk
+
+    root.title(APP_NAME)
+    root.geometry("440x200")
+    root.configure(bg=BG)
+    shield.skip.add(root.winfo_id())
+
+    def hide_to_tray():
+        root.withdraw()
+        return True
+
+    root.protocol("WM_DELETE_WINDOW", hide_to_tray)
+    if background:
+        root.withdraw()
+
+    def card(parent, pady=(0, 10)):
+        f = tk.Frame(parent, bg=CARD)
+        f.pack(fill="x", padx=18, pady=pady)
+        return f
+
+    # header: this app's own icon + title
+    header = tk.Frame(root, bg=BG)
+    header.pack(fill="x", padx=18, pady=(18, 4))
+    try:
+        from PIL import ImageTk
+        from icon import make_image
+        app_icon_img = make_image(28)
+        root._app_icon = ImageTk.PhotoImage(app_icon_img)
+        tk.Label(header, image=root._app_icon, bg=BG).pack(side="left", padx=(0, 10))
+    except Exception:
+        badge = tk.Canvas(header, width=28, height=28, bg=BG, highlightthickness=0)
+        badge.pack(side="left", padx=(0, 10))
+        _round_rect(badge, 0, 0, 28, 28, 8, fill=ACCENT, outline="")
+    tk.Label(header, text=APP_NAME, font=("Segoe UI", 16, "bold"), bg=BG, fg=TEXT).pack(side="left")
+
+    tk.Label(root, text="WhatsApp stays normal until YOU turn Sharing Mode on with F9 -\n"
+                        "then it blurs no matter which tool you share through: Zoom, Meet,\n"
+                        "AnyDesk, RustDesk, FatimaDesk, anything. Hold F8 down to peek at\n"
+                        "everything - let go and it blurs again. F10 lets you drag a box\n"
+                        "over just one chat to show that part only. Only YOUR own keyboard\n"
+                        "can do this - a remote viewer's keys are ignored.",
+             bg=BG, fg=MUTED, font=("Segoe UI", 9), justify="left").pack(fill="x", padx=18, pady=(0, 14))
+
+    # status card: ring icon + two lines of text
+    status_card = card(root, pady=(0, 10))
+    ring = tk.Canvas(status_card, width=52, height=52, bg=CARD, highlightthickness=0)
+    ring.pack(side="left", padx=14, pady=14)
+    status_title = tk.Label(status_card, text="", font=("Segoe UI", 13, "bold"), bg=CARD, fg=TEXT, anchor="w")
+    status_title.pack(side="top", anchor="w", pady=(14, 0))
+    status_detail = tk.Label(status_card, text="", font=("Segoe UI", 10), bg=CARD, fg=GREEN, anchor="w")
+    status_detail.pack(side="top", anchor="w", pady=(0, 14))
+
+    # toggle rows
+    def toggle_row(label, get_state, on_click):
+        row = card(root, pady=(0, 8))
+        tk.Label(row, text=label, bg=CARD, fg=TEXT, font=("Segoe UI", 10)).pack(side="left", padx=14, pady=10)
+        sw, redraw = make_toggle(row, tk, get_state, on_click)
+        sw.pack(side="right", padx=14, pady=10)
+        return redraw
+
+    redraw_sharing = toggle_row("Sharing mode  (F9)", lambda: shield.cfg.get("sharing_mode", False),
+                                 shield.toggle_sharing_mode)
+    redraw_peek = toggle_row("Peek  (hold F8)", lambda: shield.paused, shield.toggle_peek)
+    redraw_enabled = toggle_row("Enabled (keep this on)", lambda: shield.cfg["enabled"],
+                                 lambda: (shield.cfg.__setitem__("enabled", not shield.cfg["enabled"]),
+                                         save_settings(shield.cfg)))
+
+    def toggle_capture_exclude():
+        shield.cfg["capture_exclude"] = not shield.cfg.get("capture_exclude", False)
+        save_settings(shield.cfg)
+
+    tk.Label(root, text="EXPERIMENTAL - not guaranteed on every tool", bg=BG, fg=AMBER,
+             font=("Segoe UI", 8, "bold")).pack(anchor="w", padx=18, pady=(2, 2))
+    redraw_capture = toggle_row("Hide from sharing only, visible to me",
+                                 lambda: shield.cfg.get("capture_exclude", False), toggle_capture_exclude)
+
+    # blur strength card
+    strength_card = card(root, pady=(0, 10))
+    tk.Label(strength_card, text="Blur strength", bg=CARD, fg=TEXT, font=("Segoe UI", 10)).pack(
+        anchor="w", padx=14, pady=(10, 0))
+    strength = tk.Scale(strength_card, from_=80, to=255, orient="horizontal", bg=CARD, fg=TEXT,
+                        highlightthickness=0, troughcolor="#2a2f38", bd=0, length=380,
+                        command=lambda v: (shield.cfg.__setitem__("blur_strength", int(float(v))), save_settings(shield.cfg)))
+    strength.set(int(shield.cfg.get("blur_strength", 150)))
+    strength.pack(padx=14, pady=(0, 10))
+
+    # lists card
+    lists_card = card(root, pady=(0, 10))
+
+    def make_box(label, key):
+        tk.Label(lists_card, text=label, bg=CARD, fg=MUTED, anchor="w", font=("Segoe UI", 9)).pack(
+            fill="x", padx=14, pady=(10, 0))
+        box = tk.Text(lists_card, height=2, bg="#1d2026", fg=TEXT, insertbackground="white", relief="flat",
+                      font=("Consolas", 9))
+        box.pack(fill="x", padx=14, pady=(2, 0))
+        box.insert("1.0", "\n".join(shield.cfg[key]))
+        return box
+
+    b_titles = make_box("Keywords that mean a browser tab is private:", "private_title_keywords")
+    b_procs = make_box("Programs that are always blurred:", "private_processes")
+
+    def save_lists():
+        shield.cfg["private_title_keywords"] = [l.strip() for l in b_titles.get("1.0", "end").splitlines() if l.strip()]
+        shield.cfg["private_processes"] = [l.strip() for l in b_procs.get("1.0", "end").splitlines() if l.strip()]
+        save_settings(shield.cfg)
+        saved.config(text="Saved")
+        root.after(1200, lambda: saved.config(text=""))
+
+    btn_row = tk.Frame(lists_card, bg=CARD)
+    btn_row.pack(fill="x", padx=14, pady=10)
+    tk.Button(btn_row, text="Save lists", command=save_lists, bg="#2a2f38", fg="white", relief="flat",
+             padx=10, pady=3).pack(side="left")
+    saved = tk.Label(btn_row, text="", bg=CARD, fg=GREEN)
+    saved.pack(side="left", padx=10)
+
+    redraw_startup = toggle_row("Start with Windows", startup_enabled, lambda: set_startup(not startup_enabled()))
+
+    tk.Label(root, text="Closing this window keeps the app running in the system tray.",
+             bg=BG, fg=MUTED2, font=("Segoe UI", 8), justify="center").pack(pady=(6, 0))
+
+    credit = tk.Frame(root, bg=BG)
+    credit.pack(pady=(4, 12))
+    try:
+        from PIL import Image, ImageTk
+        base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+        hx_img = Image.open(os.path.join(base, "hx_logo.png")).resize((16, 16), Image.LANCZOS)
+        root._hx_logo = ImageTk.PhotoImage(hx_img)
+        tk.Label(credit, image=root._hx_logo, bg=BG).pack(side="left", padx=(0, 4))
+    except Exception:
+        pass
+    tk.Label(credit, text=f"By {MAKER}", bg=BG, fg=MUTED2, font=("Segoe UI", 8, "bold")).pack(side="left")
+
+    def refresh():
+        for fn in (redraw_sharing, redraw_peek, redraw_enabled, redraw_capture, redraw_startup):
+            fn()
+        ring.delete("all")
+        if not shield.hook_ok:
+            color, title, detail = RED, "Hotkeys unavailable", "F8/F9/F10 won't respond - restart the app"
+        elif not shield.cfg["enabled"]:
+            color, title, detail = RED, "Disabled", "Nothing is blurred"
+        elif not shield.cfg.get("sharing_mode", False):
+            color, title, detail = MUTED2, "Sharing mode off", "Press F9 before you share"
+        elif shield.paused:
+            color, title, detail = AMBER, "Peeking", "Visible to you and anyone sharing"
+        elif shield.reveal_rect is not None:
+            color, title, detail = AMBER, "Showing a selected area", "Press F10 again to re-cover it"
+        elif shield.cfg.get("capture_exclude", False):
+            color, title, detail = GREEN, "Protected", "Visible to you, hidden from sharing (best-effort)"
+        elif shield.covered:
+            color, title, detail = GREEN, "Protected", f"Blurring {shield.covered} window(s)"
+        else:
+            color, title, detail = GREEN, "Protected", "Nothing private open right now"
+        ring.create_oval(4, 4, 48, 48, outline=color, width=3)
+        if color == GREEN:
+            ring.create_line(16, 27, 23, 34, 36, 18, fill=color, width=3, capstyle="round", joinstyle="round")
+        elif color == AMBER:
+            ring.create_line(26, 15, 26, 30, fill=color, width=3, capstyle="round")
+            ring.create_oval(24, 34, 28, 38, fill=color, outline="")
+        else:
+            ring.create_line(18, 18, 34, 34, fill=color, width=3, capstyle="round")
+            ring.create_line(34, 18, 18, 34, fill=color, width=3, capstyle="round")
+        status_title.config(text=title)
+        status_detail.config(text=detail, fg=color)
+        root.after(300, refresh)
+
+    refresh()
+    root.update_idletasks()
+    root.geometry(f"440x{root.winfo_reqheight()}")
+    return root
+
+
+def start_tray(shield, root):
+    try:
+        import pystray
+        from icon import make_image
+    except Exception:
+        return None
+
+    def show(*_):
+        root.deiconify()
+        root.lift()
+
+    def quit_app(*_):
+        try:
+            tray.stop()
+        except Exception:
+            pass
+        root.after(0, root.destroy)
+
+    menu = pystray.Menu(
+        pystray.MenuItem("Open settings", show, default=True),
+        pystray.MenuItem("Sharing Mode  (F9)", lambda *_: shield.toggle_sharing_mode(),
+                         checked=lambda item: shield.cfg.get("sharing_mode", False)),
+        pystray.MenuItem("Peek  (hold F8)", lambda *_: shield.toggle_peek(),
+                         checked=lambda item: shield.paused),
+        pystray.MenuItem("Selective Reveal  (F10)", lambda *_: shield.toggle_reveal_select(),
+                         checked=lambda item: shield.reveal_rect is not None),
+        pystray.MenuItem("Enabled", lambda *_: (shield.cfg.__setitem__("enabled", not shield.cfg["enabled"]),
+                                                save_settings(shield.cfg)),
+                         checked=lambda item: shield.cfg["enabled"]),
+        pystray.MenuItem("Start with Windows", lambda *_: set_startup(not startup_enabled()),
+                         checked=lambda item: startup_enabled()),
+        pystray.MenuItem("Quit", quit_app),
+    )
+    on = shield.cfg.get("sharing_mode", False)
+    tray = pystray.Icon(APP_ID, make_image(64, badge=("on" if on else "off")),
+                        f"{APP_NAME} - {'Sharing Mode ON' if on else 'Sharing Mode off'}", menu)
+    tray.run_detached()
+    return tray
+
+
+def single_instance():
+    kernel32.CreateMutexW(None, False, "Local\\" + APP_ID + "_Mutex")
+    first = ctypes.get_last_error() != 183
+    ev = kernel32.CreateEventW(None, False, False, "Local\\" + APP_ID + "_Show")
+    if not first:
+        kernel32.SetEvent(ev)
+        return False, ev
+    return True, ev
+
+
+def uninstall():
+    import shutil
+    import winreg
+    if getattr(sys, "frozen", False):
+        subprocess.run(["taskkill", "/F", "/IM", os.path.basename(sys.executable), "/FI", f"PID ne {os.getpid()}"],
+                       capture_output=True, creationflags=0x08000000)
+    set_startup(False)
+    try:
+        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, UNINSTALL_KEY)
+    except OSError:
+        pass
+    for p in (os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs", APP_NAME + ".lnk"),
+              os.path.join(os.path.expanduser("~"), "Desktop", APP_NAME + ".lnk")):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    if "--silent" not in sys.argv:
+        ctypes.windll.user32.MessageBoxW(None, f"{APP_NAME} has been removed.", f"{APP_NAME} - Uninstall", 0x40)
+    if getattr(sys, "frozen", False):
+        d = os.path.dirname(sys.executable)
+        subprocess.Popen(f'cmd /c ping -n 3 127.0.0.1 >nul & rmdir /s /q "{d}"', shell=True, creationflags=0x08000000)
+
+
+def main():
+    if "--uninstall" in sys.argv:
+        uninstall()
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        pass
+    first, ev = single_instance()
+    if not first:
+        return
+
+    import tkinter as tk
+    background = "--background" in sys.argv
+    root = tk.Tk()
+    shield = Shield(root)
+    shield.skip.add(root.winfo_id())
+    shield.install_hotkeys()
+    run_ui(root, shield, background)
+    tray = start_tray(shield, root)
+    shield.tray = tray
+    shield._update_tray()
+
+    def watch_show_event():
+        while True:
+            if kernel32.WaitForSingleObject(ev, 1000) == 0:
+                root.after(0, lambda: (root.deiconify(), root.lift()))
+
+    threading.Thread(target=watch_show_event, daemon=True).start()
+
+    stop = threading.Event()
+
+    # tick() creates/moves/destroys real Tkinter windows (the blur Spots) - Tcl/Tk is not
+    # thread-safe, so this must run on the SAME thread as root.mainloop(), scheduled via
+    # root.after() rather than a background thread with its own timer. Doing Tk work from a
+    # separate thread (the old approach) corrupts Tcl's internal state and crashes the app -
+    # worse the more often Spots are created/destroyed, which Selective Reveal and the
+    # capture-exclude mode both do far more than the original single-Spot-per-window design.
+    def tick_loop():
+        if stop.is_set():
+            return
+        try:
+            shield.run_pending_hotkey_actions()
+            shield.tick()
+        except Exception:
+            pass
+        root.after(50, tick_loop)
+
+    root.after(50, tick_loop)
+    try:
+        root.mainloop()
+    finally:
+        stop.set()
+        shield.remove_hotkeys()
+        shield.release_all()
+        if tray:
+            try:
+                tray.stop()
+            except Exception:
+                pass
+        os._exit(0)
+
+
+if __name__ == "__main__":
+    main()

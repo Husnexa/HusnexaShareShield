@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+dist/
+build/
+HusnexaShareShield-Setup.exe
+*.spec
+.unslop-anything/
