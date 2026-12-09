@@ -32,7 +32,7 @@ No code is ever injected into WhatsApp or any other app. Share Shield only draws
 Requires Python 3.11+ on Windows.
 
 ```powershell
-pip install pyinstaller pillow psutil pystray
+pip install -r requirements.txt
 powershell -File build.ps1
 ```
 

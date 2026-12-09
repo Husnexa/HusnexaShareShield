@@ -1,0 +1,5 @@
+Pillow>=10.0
+psutil>=5.9
+pystray>=0.19
+# only needed to build the .exe and installer:
+pyinstaller>=6.0
