@@ -25,11 +25,14 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
+import webbrowser
 import winreg
 
 APP_NAME = "Husnexa Share Shield"
 APP_ID = "HusnexaShareShield"
-VERSION = "4.1.0"
+VERSION = "1.1.0"
+UPDATE_REPO = "Husnexa/HusnexaShareShield"
 
 LOCAL = os.environ.get("LOCALAPPDATA", os.path.expanduser("~"))
 APP_DIR = os.path.join(LOCAL, APP_ID)
@@ -168,12 +171,23 @@ class _AccentPolicy(ctypes.Structure):
 
 
 def apply_acrylic(hwnd, strength):
-    """Blur whatever is behind this window (Windows' own acrylic blur), no injection involved."""
+    """Blur whatever is behind this window (Windows' own acrylic blur), no injection involved.
+
+    SetWindowCompositionAttribute is undocumented and can silently no-op on some Windows builds
+    (it returns a plain bool, not an exception, so a failure here used to be invisible and the
+    panel would stay fully transparent - meaning the window underneath stayed visible even
+    though the app reported "Protected"). SetLayeredWindowAttributes with full alpha is called
+    first as a guaranteed-opaque fallback: even if the acrylic call below does nothing, the
+    panel is still a solid black rectangle that actually hides what's behind it."""
+    try:
+        user32.SetLayeredWindowAttributes(wt.HWND(hwnd), 0, 255, LWA_ALPHA)
+    except Exception:
+        pass
     try:
         policy = _AccentPolicy(4, 0, (int(strength) << 24) | 0x101010, 0)  # 4 = ACRYLICBLURBEHIND
         data = _WinCompAttrData(19, ctypes.cast(ctypes.pointer(policy), ctypes.c_void_p), ctypes.sizeof(policy))
-        user32.SetWindowCompositionAttribute(wt.HWND(hwnd), ctypes.byref(data))
-        return True
+        ok = user32.SetWindowCompositionAttribute(wt.HWND(hwnd), ctypes.byref(data))
+        return bool(ok)
     except Exception:
         return False
 
@@ -292,7 +306,10 @@ def is_private(cfg, title, exe):
 def load_settings():
     cfg = json.loads(json.dumps(DEFAULTS))
     try:
-        with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+        # utf-8-sig tolerates a BOM (e.g. if the file was ever hand-edited by a tool that writes
+        # one) - with plain "utf-8", json.load() raises on a BOM and this whole block is silently
+        # skipped, quietly resetting every saved setting (including sharing_mode) back to defaults.
+        with open(SETTINGS_PATH, "r", encoding="utf-8-sig") as f:
             cfg.update(json.load(f))
     except Exception:
         pass
@@ -306,6 +323,34 @@ def save_settings(cfg):
             json.dump(cfg, f, indent=2)
     except Exception:
         pass
+
+
+def _version_tuple(v):
+    v = v.strip().lstrip("vV")
+    out = []
+    for part in v.split("."):
+        digits = "".join(ch for ch in part if ch.isdigit())
+        out.append(int(digits) if digits else 0)
+    return tuple(out)
+
+
+def check_for_update():
+    """Hits GitHub's releases API - a plain network call, so this must only ever run on a
+    background thread, never the Tk main thread. Returns (tag, release_url) if the latest
+    GitHub release is newer than this build, else None. Never raises - a failed check (offline,
+    rate-limited, repo renamed) should just mean "no update found", not a crash."""
+    url = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": APP_ID})
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        tag = data.get("tag_name", "")
+        html_url = data.get("html_url") or f"https://github.com/{UPDATE_REPO}/releases/latest"
+        if tag and _version_tuple(tag) > _version_tuple(VERSION):
+            return tag, html_url
+    except Exception:
+        pass
+    return None
 
 
 def startup_command():
@@ -395,6 +440,8 @@ class Shield:
         self._excluded_hwnds = set()  # hwnds currently set to WDA_EXCLUDEFROMCAPTURE
         self.tray = None           # assigned by main() once the tray icon exists
         self.hook_ok = False       # set by install_hotkeys() - False means F8/F9/F10 do nothing
+        self.update_info = None    # (tag, url) once a background check finds a newer GitHub release
+        self._update_toasted = False
         if self.cfg.get("sharing_mode", False):
             self._apply_notification_mute(True)
 
@@ -740,6 +787,15 @@ def run_ui(root, shield, background):
         _round_rect(badge, 0, 0, 28, 28, 8, fill=ACCENT, outline="")
     tk.Label(header, text=APP_NAME, font=("Segoe UI", 16, "bold"), bg=BG, fg=TEXT).pack(side="left")
 
+    update_label = tk.Label(root, text="", bg=BG, fg=ACCENT, font=("Segoe UI", 9, "underline"),
+                            cursor="hand2", anchor="w")
+
+    def open_update(_=None):
+        if shield.update_info:
+            webbrowser.open(shield.update_info[1])
+
+    update_label.bind("<Button-1>", open_update)
+
     tk.Label(root, text="WhatsApp stays normal until YOU turn Sharing Mode on with F9 -\n"
                         "then it blurs no matter which tool you share through: Zoom, Meet,\n"
                         "AnyDesk, RustDesk, FatimaDesk, anything. Hold F8 down to peek at\n"
@@ -868,6 +924,22 @@ def run_ui(root, shield, background):
             ring.create_line(34, 18, 18, 34, fill=color, width=3, capstyle="round")
         status_title.config(text=title)
         status_detail.config(text=detail, fg=color)
+
+        was_mapped = update_label.winfo_ismapped()
+        if shield.update_info:
+            tag, _url = shield.update_info
+            update_label.config(text=f"Update {tag} available - click to download")
+            if not was_mapped:
+                update_label.pack(fill="x", padx=18, pady=(0, 10), before=status_card)
+            if not shield._update_toasted:
+                shield._update_toasted = True
+                shield.show_toast(f"Update available: {tag}", ACCENT)
+        elif was_mapped:
+            update_label.pack_forget()
+        if shield.update_info is not None and not was_mapped:
+            root.update_idletasks()
+            root.geometry(f"440x{root.winfo_reqheight()}")
+
         root.after(300, refresh)
 
     refresh()
@@ -907,6 +979,10 @@ def start_tray(shield, root):
                          checked=lambda item: shield.cfg["enabled"]),
         pystray.MenuItem("Start with Windows", lambda *_: set_startup(not startup_enabled()),
                          checked=lambda item: startup_enabled()),
+        pystray.MenuItem(lambda item: f"Update available: {shield.update_info[0]}"
+                         if shield.update_info else "Check for Updates",
+                         lambda *_: webbrowser.open(shield.update_info[1] if shield.update_info
+                                                    else f"https://github.com/{UPDATE_REPO}/releases/latest")),
         pystray.MenuItem("Quit", quit_app),
     )
     on = shield.cfg.get("sharing_mode", False)
@@ -979,6 +1055,15 @@ def main():
                 root.after(0, lambda: (root.deiconify(), root.lift()))
 
     threading.Thread(target=watch_show_event, daemon=True).start()
+
+    def check_update_bg():
+        # Network call only - never touches Tk/Tcl, so running it on its own thread is safe.
+        # The UI's own 300ms refresh() loop (main thread) just reads shield.update_info.
+        result = check_for_update()
+        if result:
+            shield.update_info = result
+
+    threading.Thread(target=check_update_bg, daemon=True).start()
 
     stop = threading.Event()
 
