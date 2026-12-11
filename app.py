@@ -1013,8 +1013,14 @@ def uninstall():
         winreg.DeleteKey(winreg.HKEY_CURRENT_USER, UNINSTALL_KEY)
     except OSError:
         pass
-    for p in (os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs", APP_NAME + ".lnk"),
-              os.path.join(os.path.expanduser("~"), "Desktop", APP_NAME + ".lnk")):
+    # The installer puts the Desktop shortcut in the real Desktop folder, which is under
+    # OneDrive when OneDrive backs it up - look there, and in the old ~\Desktop spot too.
+    desktops = {os.path.join(os.path.expanduser("~"), "Desktop")}
+    buf = ctypes.create_unicode_buffer(260)
+    if ctypes.windll.shell32.SHGetFolderPathW(None, 0x10, None, 0, buf) == 0 and buf.value:  # CSIDL_DESKTOPDIRECTORY
+        desktops.add(buf.value)
+    for p in [os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs", APP_NAME + ".lnk")] + \
+             [os.path.join(d, APP_NAME + ".lnk") for d in desktops]:
         try:
             os.remove(p)
         except OSError:
