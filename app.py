@@ -21,6 +21,7 @@ import ctypes
 import ctypes.wintypes as wt
 import json
 import os
+import queue
 import subprocess
 import sys
 import threading
@@ -433,7 +434,9 @@ class Shield:
         self._hook = None
         self._hook_cb = None       # keep the ctypes callback alive (GC would crash the hook)
         self._keys_down = set()    # physical keys currently held - stops auto-repeat re-firing
-        self._pending = []         # hotkey actions queued by the hook, drained on the main thread
+        # Actions queued by the keyboard hook, the tray menu thread and the "show window" event
+        # thread, run later on the Tk main thread. SimpleQueue so other threads can add safely.
+        self._pending = queue.SimpleQueue()
         self._muted_notifications = {}  # aumid -> previous Enabled value, while sharing mode is on
         self.reveal_rect = None    # (x,y,w,h) screen rect picked with F10 - stays uncovered
         self._selecting = False    # a Selective Reveal drag-selection is currently on screen
@@ -597,17 +600,17 @@ class Shield:
                 if not down:
                     self._keys_down.discard(vk)
                     if not injected and vk == VK_F8:
-                        self._pending.append("peek_off")
+                        self._pending.put("peek_off")
                 else:
                     # Windows re-sends WM_KEYDOWN repeatedly while a key is held (auto-repeat).
                     # Only act on the very first down-event for this key, not every repeat.
                     if not injected and vk not in self._keys_down:
                         if vk == VK_F9:
-                            self._pending.append("sharing")
+                            self._pending.put("sharing")
                         elif vk == VK_F8:
-                            self._pending.append("peek_on")
+                            self._pending.put("peek_on")
                         elif vk == VK_F10:
-                            self._pending.append("reveal")
+                            self._pending.put("reveal")
                     self._keys_down.add(vk)
             return user32.CallNextHookEx(None, nCode, wParam, lParam)
 
@@ -622,10 +625,11 @@ class Shield:
 
     def run_pending_hotkey_actions(self):
         """Called from tick_loop (main thread, outside any hook) - safe to touch Tk here."""
-        if not self._pending:
-            return
-        actions, self._pending = self._pending, []
-        for action in actions:
+        while True:
+            try:
+                action = self._pending.get_nowait()
+            except queue.Empty:
+                return False
             try:
                 if action == "sharing":
                     self.toggle_sharing_mode()
@@ -633,8 +637,16 @@ class Shield:
                     self._set_peek(True)
                 elif action == "peek_off":
                     self._set_peek(False)
+                elif action == "peek_toggle":
+                    self.toggle_peek()
                 elif action == "reveal":
                     self.toggle_reveal_select()
+                elif action == "show":
+                    self.root.deiconify()
+                    self.root.lift()
+                elif action == "quit":
+                    self.root.destroy()
+                    return True
             except Exception:
                 pass
 
@@ -955,24 +967,26 @@ def start_tray(shield, root):
     except Exception:
         return None
 
+    # These callbacks run on pystray's own thread. Tk is not thread-safe, so anything that
+    # touches a window (the toast, the F10 selection overlay, showing or closing the settings
+    # window) is queued and done by tick_loop on the Tk main thread, like the hotkeys.
     def show(*_):
-        root.deiconify()
-        root.lift()
+        shield._pending.put("show")
 
     def quit_app(*_):
         try:
             tray.stop()
         except Exception:
             pass
-        root.after(0, root.destroy)
+        shield._pending.put("quit")
 
     menu = pystray.Menu(
         pystray.MenuItem("Open settings", show, default=True),
-        pystray.MenuItem("Sharing Mode  (F9)", lambda *_: shield.toggle_sharing_mode(),
+        pystray.MenuItem("Sharing Mode  (F9)", lambda *_: shield._pending.put("sharing"),
                          checked=lambda item: shield.cfg.get("sharing_mode", False)),
-        pystray.MenuItem("Peek  (hold F8)", lambda *_: shield.toggle_peek(),
+        pystray.MenuItem("Peek  (hold F8)", lambda *_: shield._pending.put("peek_toggle"),
                          checked=lambda item: shield.paused),
-        pystray.MenuItem("Selective Reveal  (F10)", lambda *_: shield.toggle_reveal_select(),
+        pystray.MenuItem("Selective Reveal  (F10)", lambda *_: shield._pending.put("reveal"),
                          checked=lambda item: shield.reveal_rect is not None),
         pystray.MenuItem("Enabled", lambda *_: (shield.cfg.__setitem__("enabled", not shield.cfg["enabled"]),
                                                 save_settings(shield.cfg)),
@@ -1052,7 +1066,7 @@ def main():
     def watch_show_event():
         while True:
             if kernel32.WaitForSingleObject(ev, 1000) == 0:
-                root.after(0, lambda: (root.deiconify(), root.lift()))
+                shield._pending.put("show")   # Tk work belongs on the main thread
 
     threading.Thread(target=watch_show_event, daemon=True).start()
 
@@ -1077,7 +1091,8 @@ def main():
         if stop.is_set():
             return
         try:
-            shield.run_pending_hotkey_actions()
+            if shield.run_pending_hotkey_actions():
+                return   # "quit" destroyed the root window - mainloop is ending
             shield.tick()
         except Exception:
             pass
