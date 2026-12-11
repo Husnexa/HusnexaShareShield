@@ -442,8 +442,15 @@ class Shield:
         self.hook_ok = False       # set by install_hotkeys() - False means F8/F9/F10 do nothing
         self.update_info = None    # (tag, url) once a background check finds a newer GitHub release
         self._update_toasted = False
-        if self.cfg.get("sharing_mode", False):
-            self._apply_notification_mute(True)
+        # The user's own Enabled values from before Sharing Mode muted them live inside cfg so
+        # they are written to settings.json: if the app is closed, killed or the PC restarts
+        # while Sharing Mode is on, the next run still knows what to restore - instead of
+        # reading back its own "muted" value and leaving notifications off for good.
+        self._muted_notifications = self.cfg.setdefault("muted_notifications", {})
+        # Re-apply the mute if Sharing Mode was left on, or restore notifications if a saved
+        # mute is left over with Sharing Mode off.
+        if self.cfg.get("sharing_mode", False) or self._muted_notifications:
+            self._apply_notification_mute(self.cfg.get("sharing_mode", False))
 
     def toggle_sharing_mode(self):
         self.cfg["sharing_mode"] = not self.cfg.get("sharing_mode", False)
@@ -486,12 +493,15 @@ class Shield:
         if mute:
             for aumid in NOTIFICATION_AUMIDS:
                 prev = set_app_notifications(aumid, enabled=False)
-                if prev is not None:
+                # Keep the value saved by an earlier run: what the registry holds now may be
+                # our own mute, not the user's choice.
+                if prev is not None and aumid not in self._muted_notifications:
                     self._muted_notifications[aumid] = prev
         else:
-            for aumid, prev in self._muted_notifications.items():
+            for aumid, prev in list(self._muted_notifications.items()):
                 set_app_notifications(aumid, enabled=bool(prev))
             self._muted_notifications.clear()
+        save_settings(self.cfg)
 
     def toggle_peek(self):
         self.paused = not self.paused
